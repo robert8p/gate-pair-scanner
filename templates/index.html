@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Gate Pair Scanner</title>
+  <link rel="stylesheet" href="/static/styles.css"/>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Gate Pair Scanner</h1>
+      <div class="sub">
+        Scans Gate spot pairs (public data, no keys). Anything failing strict liquidity/behavior rules is flagged <b>DNT</b>.
+        <br/>
+        <b>Score</b> = quality/execution score (0–100), not a probability. <b>Edge%</b> = empirical probability estimate by bucket for the next <span id="edgeH"></span>.
+      </div>
+
+      <div class="controls">
+        <button id="scanBtn">Scan now</button>
+        <label class="chk"><input type="checkbox" id="passOnly"/> PASS only</label>
+        <span id="status" class="status">Connecting…</span>
+      </div>
+      <div id="meta" class="meta"></div>
+      <div id="err" class="err"></div>
+    </header>
+
+    <main>
+      <div class="table-wrap">
+      <table id="tbl">
+        <thead>
+          <tr>
+            <th class="tip" data-tip="PASS means all safety gates passed (potential GO). DNT means the scanner recommends Do Not Trade.">Status</th>
+            <th class="tip" data-tip="Plain-language GO/NO-GO summary derived from the rules that fired. Hover values for detail.">Decision</th>
+            <th class="tip" data-tip="Quality/execution score (0–100). Higher = easier to enter/exit without paying spread/slippage. Not a probability.">Score</th>
+            <th class="tip" data-tip="Empirical chance of reaching +2% within the next scan horizon for similar historical setups (bucketed). Warms up with sample size n.">Edge +2%</th>
+            <th class="tip" data-tip="Empirical chance of reaching +5% within the next scan horizon for similar historical setups (bucketed). Warms up with sample size n.">Edge +5%</th>
+            <th class="tip" data-tip="How many historical samples are in the bucket used to compute Edge%. Higher = more reliable.">n</th>
+            <th class="tip" data-tip="Gate spot pair. Click to copy.">Pair</th>
+            <th class="tip" data-tip="Estimated cheapest exchange to trade this coin right now, using public bid/ask spreads plus a default taker-fee assumption. Hover for the cost breakdown by venue.">Cheapest Venue</th>
+            <th class="tip" data-tip="Last traded price.">Last</th>
+            <th class="tip" data-tip="Bid/ask spread in basis points. Lower is better. Wide spreads behave like a 'tax' on every trade.">Spread (bps)</th>
+            <th class="tip" data-tip="4h ATR%% (average true range as percent). Higher = more movement potential. Too low = unlikely to hit +2%%/+5%%.">ATR 4h (%)</th>
+            <th class="tip" data-tip="24h quote volume (approx USD). Higher = easier execution and less manipulation risk.">24h Quote Vol</th>
+            <th class="tip" data-tip="Why the scanner says GO or NO GO. Shows both (a) positive factors present and (b) any blocking red flags. For DNT rows you will usually see at least one red flag; for PASS rows you should see mainly positive factors.">Reasons</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      </div>
+    </main>
+
+    <footer>
+      <div>
+        Tip: set <code>DEEP_SCAN_LIMIT</code> on Render to control how many pairs are deep-scanned (default 650).
+        For persistent Edge% learning, add a Render Disk and set <code>EDGE_DB_PATH</code> to the disk path (see README).
+      </div>
+    </footer>
+  </div>
+
+<script>
+const statusEl = document.getElementById('status');
+const errEl = document.getElementById('err');
+const metaEl = document.getElementById('meta');
+const edgeHEl = document.getElementById('edgeH');
+const tbody = document.querySelector('#tbl tbody');
+const passOnly = document.getElementById('passOnly');
+const scanBtn = document.getElementById('scanBtn');
+
+
+let CFG = {};
+
+function escapeHtml(s) {
+  if (s === null || s === undefined) return '';
+  return String(s)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
+async function loadConfig() {
+  try {
+    const r = await fetch('/api/config');
+    CFG = await r.json();
+  } catch (e) {
+    CFG = {};
+  }
+}
+
+function classify(value, goodMax, okMax) {
+  if (value === null || value === undefined || isNaN(value)) return {label: 'n/a', cls: 'na'};
+  if (value <= goodMax) return {label: 'good', cls: 'good'};
+  if (value <= okMax) return {label: 'ok', cls: 'ok'};
+  return {label: 'bad', cls: 'bad'};
+}
+
+function scoreTip(r, cfg) {
+  const th = cfg?.pass_score_threshold ?? 78;
+  const s = r.score ?? null;
+  if (s === null || s === undefined) return 'Score is unavailable.';
+  if (s >= th) return `Score ${s.toFixed(1)} ≥ ${th}. Good execution conditions (relative to the scanner rules).`;
+  return `Score ${s.toFixed(1)} < ${th}. Even if price moves, execution quality is weaker (spread/slippage/behaviour).`;
+}
+
+function spreadTip(r, cfg) {
+  const max = cfg?.max_spread_bps ?? 35;
+  const v = r.spread_bps ?? null;
+  if (v === null || v === undefined) return 'Spread not available.';
+  if (v <= 6) return `Tight spread (${v.toFixed(1)} bps). Lower entry/exit friction.`;
+  if (v <= max) return `Moderate spread (${v.toFixed(1)} bps). Watch fees and execution. Fail threshold is ${max} bps.`;
+  return `Wide spread (${v.toFixed(1)} bps) > ${max} bps. This is a strong red flag for trading.`;
+}
+
+function atrTip(r, cfg) {
+  const minAtr = cfg?.min_atr_4h_pct ?? 0.6;
+  const v = r.details?.atr4h_pct;
+  if (v === null || v === undefined || isNaN(v)) return 'ATR not available yet (candles may still be warming).';
+  if (v >= minAtr) return `ATR 4h ${v.toFixed(3)}% ≥ ${minAtr}%. Enough movement potential to make +2%/+5% plausible.`;
+  return `ATR 4h ${v.toFixed(3)}% < ${minAtr}%. Too little movement; likely to chop / fail +2%/+5% targets.`;
+}
+
+
+function venueLabel(r) {
+  const v = r.best_venue;
+  const c = r.best_venue_cost_bps;
+  if (!v || c === null || c === undefined || c === '') return '';
+  return `${v} (${fmtNum(c, 1)} bps)`;
+}
+
+function venueTip(r) {
+  const d = r.best_venue_detail;
+  if (!d || !d.components) {
+    return 'No venue comparison available (disabled or data unavailable).';
+  }
+  const lines = [];
+  if (d.note) lines.push(d.note);
+  lines.push('');
+  const comps = d.components.slice(0, 8);
+  for (const c of comps) {
+    const feePart = (c.taker_fee_bps !== undefined && c.taker_fee_bps !== null)
+      ? `fee ${fmtNum(c.taker_fee_bps, 1)}×2`
+      : 'fee ?';
+    lines.push(`${c.venue}: total ${fmtNum(c.total_cost_bps, 1)} bps (spread ${fmtNum(c.spread_bps, 1)} + ${feePart})`);
+  }
+  return lines.join('\n');
+}
+
+
+function volTip(r, cfg) {
+  const minVol = cfg?.min_quote_vol_24h ?? 150000;
+  const v = r.quote_vol_24h ?? null;
+  if (v === null || v === undefined) return 'Volume not available.';
+  if (v >= minVol) return `24h quote volume ${Math.round(v).toLocaleString()} ≥ ${Math.round(minVol).toLocaleString()}. Better liquidity and price discovery.`;
+  return `24h quote volume ${Math.round(v).toLocaleString()} < ${Math.round(minVol).toLocaleString()}. Higher manipulation / spread risk.`;
+}
+
+function edgeTip(r, field, cfg) {
+  const hz = cfg?.edge_horizon_minutes ?? 240;
+  const minN = cfg?.edge_min_samples_show ?? 200;
+  const n = r.edge_n ?? 0;
+  const val = (field === 'edge_up2_pct') ? r.edge_up2_pct : r.edge_up5_pct;
+  if (!r.edge_ready) return `Edge% is still warming. The bucket has n=${n} (<${minN}). Treat as "unknown" until enough samples build up.`;
+  if (val === null || val === undefined) return `Edge% unavailable.`;
+  return `Empirical Edge% over ~${hz} minutes for similar historical setups in the same bucket (n=${n}). It's not a guarantee, but it helps compare candidates.`;
+}
+
+function reasonExplain(reason, cfg) {
+  // Returns {short, tip, cls}
+  const maxSpread = cfg?.max_spread_bps ?? 35;
+  const minDepth = cfg?.min_depth_usd_1pct ?? 25000;
+  const maxSlip = cfg?.max_slippage_pct ?? 0.5;
+  const maxRsi = cfg?.max_rsi ?? 78;
+  const vwapOver = cfg?.vwap_overext_pct ?? 1.8;
+  const notional = cfg?.test_notional_usd ?? 1000;
+  const minAtr = cfg?.min_atr_4h_pct ?? 0.6;
+
+  let tip = '';
+  let cls = 'bad';
+
+  if (reason.startsWith('Spread too wide')) {
+    tip = `Bad: the bid/ask spread is wide. Wide spreads mean you pay more to enter/exit and can get 'picked off'. This rule fails above ${maxSpread} bps.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('Thin depth')) {
+    tip = `Bad: there isn't enough liquidity within ±1% of mid. Thin books are easy to spike and hard to exit. This rule fails if either side has < $${Math.round(minDepth).toLocaleString()} depth within ±1%.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('High buy slippage')) {
+    tip = `Bad: estimated market-buy slippage for ~$${Math.round(notional).toLocaleString()} is too high. If slippage > ${maxSlip}%, the pair is DNT.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('High sell slippage')) {
+    tip = `Bad: estimated market-sell slippage for ~$${Math.round(notional).toLocaleString()} is too high. If slippage > ${maxSlip}%, the pair is DNT.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('Low volatility')) {
+    tip = `Bad: low 4h ATR%. Low ATR means limited movement; hitting +2%/+5% becomes unlikely. The scanner requires ≥ ${minAtr}% over the horizon.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('Risk-off regime')) {
+    tip = `Bad: market regime looks risk-off (e.g., benchmark down / weak momentum). In risk-off, even 'strong' alts tend to fade. The scanner blocks longs here.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('Overbought RSI')) {
+    tip = `Bad: RSI is high (>${maxRsi}). Overbought conditions often mean late entries and pullbacks.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason.startsWith('Overextended vs VWAP')) {
+    tip = `Bad: price is stretched above VWAP by more than ~${vwapOver}%. Overextension often mean-reverts.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Rejection wick') {
+    tip = `Bad: the latest candle has a strong rejection wick, suggesting buyers were rejected and supply stepped in.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Momentum fading') {
+    tip = `Bad: short-term momentum is slowing (e.g., higher highs are failing / returns decelerating). This often precedes chop or reversal.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'No mid price') {
+    tip = `Bad: missing bid/ask or last price; can't evaluate.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Order book error') {
+    tip = `Bad: couldn't read the order book reliably; execution risk unknown.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Insufficient candles') {
+    tip = `Bad: not enough recent candles to compute indicators reliably.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Candle error') {
+    tip = `Bad: candle data fetch/parse failed; indicators are unknown.`;
+    return {short: reason, tip, cls};
+  }
+  if (reason === 'Score below threshold') {
+    tip = `Bad: overall quality score is below the PASS threshold (see Score tooltip).`;
+    return {short: reason, tip, cls};
+  }
+
+  // Fallback
+  tip = `Flagged by scanner rule: ${reason}`;
+  return {short: reason, tip, cls};
+}
+
+function renderReasons(reasons, cfg) {
+  if (!reasons || reasons.length === 0) return '<span class="muted">—</span>';
+  const shown = reasons.slice(0, 3);
+  const more = reasons.length - shown.length;
+  const badges = shown.map(r => {
+    const ex = reasonExplain(r, cfg);
+    return `<span class="badge tip ${ex.cls}" data-tip="${escapeHtml(ex.tip)}">${escapeHtml(ex.short)}</span>`;
+  }).join(' ');
+  if (more > 0) {
+    const full = reasons.join('\n• ');
+    return badges + ` <span class="badge tip more" data-tip="• ${escapeHtml(full)}">+${more} more</span>`;
+  }
+  return badges;
+}
+
+
+function renderPassReasons(passReasons) {
+  if (!passReasons || passReasons.length === 0) return '<span class="muted">—</span>';
+  return passReasons.map((p) => {
+    const short = p.short ?? '';
+    const tip = p.tip ?? '';
+    return `<span class="badge good tip" data-tip="${escapeHtml(tip)}">${escapeHtml(short)}</span>`;
+  }).join(' ');
+}
+
+function renderRowReasons(r, cfg) {
+  if (!r) return '<span class="muted">—</span>';
+  const good = Array.isArray(r.pass_reasons) ? r.pass_reasons : [];
+  const bad = Array.isArray(r.reasons) ? r.reasons : [];
+  const parts = [];
+  if (good.length > 0) parts.push(renderPassReasons(good));
+  if (bad.length > 0) parts.push(renderReasons(bad, cfg));
+  if (parts.length === 0) return '<span class="muted">—</span>';
+  return parts.join(' ');
+}
+
+function decisionSummary(r, riskOff, cfg) {
+  const reasons = r.reasons || [];
+  if (riskOff) {
+    return {
+      label: 'NO GO',
+      cls: 'dnt',
+      summary: 'Market regime risk-off (scanner blocks longs).',
+      tip: factorTooltip(r, cfg, true),
+    };
+  }
+
+  if (r.status === 'PASS') {
+    return {
+      label: 'GO',
+      cls: 'pass',
+      summary: (r.pass_reasons && r.pass_reasons.length) ? (r.pass_reasons.slice(0,3).map(x=>x.short).join(' • ')) : 'Passed liquidity/behaviour gates. Still not a guarantee.',
+      tip: factorTooltip(r, cfg, false),
+    };
+  }
+
+  // DNT: choose primary reason category for a short summary
+  const primary = reasons[0] || 'One or more red flags fired.';
+  let summary = primary;
+  if (primary.startsWith('Thin depth') || primary.includes('slippage') || primary.includes('Spread')) {
+    summary = 'Execution risk (spread/depth/slippage).';
+  } else if (primary.startsWith('Low volatility')) {
+    summary = 'Low movement potential for +2%/+5%.';
+  } else if (primary.startsWith('Risk-off')) {
+    summary = 'Risk-off market regime.';
+  } else if (primary.startsWith('Overbought') || primary.startsWith('Overextended') || primary === 'Rejection wick' || primary === 'Momentum fading') {
+    summary = 'Late entry / reversal risk.';
+  }
+
+  return {
+    label: 'NO GO',
+    cls: 'dnt',
+    summary,
+    tip: factorTooltip(r, cfg, false),
+  };
+}
+
+function factorTooltip(r, cfg, riskOff) {
+  const maxSpread = cfg?.max_spread_bps ?? 35;
+  const minDepth = cfg?.min_depth_usd_1pct ?? 25000;
+  const maxSlip = cfg?.max_slippage_pct ?? 0.5;
+  const minAtr = cfg?.min_atr_4h_pct ?? 0.6;
+  const thScore = cfg?.pass_score_threshold ?? 78;
+  const notional = cfg?.test_notional_usd ?? 1000;
+
+  const spread = r.spread_bps;
+  const bd = r.details?.bid_depth_1pct;
+  const ad = r.details?.ask_depth_1pct;
+  const depthMin = (bd !== undefined && ad !== undefined) ? Math.min(bd, ad) : null;
+  const buySlip = r.details?.buy_slip_pct;
+  const sellSlip = r.details?.sell_slip_pct;
+  const atr = r.details?.atr4h_pct;
+  const rsi = r.details?.rsi;
+  const vwapGap = r.details?.vwap_gap_pct;
+  const wick = r.details?.wick;
+  const fading = r.details?.momentum_fading;
+
+  const lines = [];
+  lines.push(`Decision breakdown`);
+  lines.push(`• Regime: ${riskOff ? 'RISK-OFF (block longs)' : 'ok'}`);
+  lines.push(`• Score: ${fmtNum(r.score,1)} (PASS ≥ ${thScore})`);
+  lines.push(`• Spread: ${fmtNum(spread,1)} bps (fail > ${maxSpread})`);
+  lines.push(`• Depth ±1%: ${depthMin !== null ? '$' + Math.round(depthMin).toLocaleString() : 'n/a'} (fail < $${Math.round(minDepth).toLocaleString()})`);
+  lines.push(`• Slippage (~$${Math.round(notional).toLocaleString()}): buy ${buySlip ?? 'n/a'}% / sell ${sellSlip ?? 'n/a'}% (fail > ${maxSlip}%)`);
+  lines.push(`• ATR 4h: ${atr ?? 'n/a'}% (min ≥ ${minAtr}%)`);
+  lines.push(`• RSI: ${rsi ?? 'n/a'}`);
+  lines.push(`• VWAP gap: ${vwapGap ?? 'n/a'}%`);
+  lines.push(`• Wick score: ${wick ?? 'n/a'}`);
+  lines.push(`• Momentum fading: ${fading === true ? 'yes' : fading === false ? 'no' : 'n/a'}`);
+  if (r.reasons?.length) {
+    lines.push('');
+    lines.push('Fired rules:');
+    lines.push('• ' + r.reasons.join('\n• '));
+  }
+  return lines.join('\n');
+}
+function fmtNum(x, dp=2) {
+  if (x === null || x === undefined) return '';
+  if (typeof x === 'number') return x.toLocaleString(undefined, {maximumFractionDigits: dp});
+  return x;
+}
+function fmtPct(x) {
+  if (x === null || x === undefined) return '';
+  return (typeof x === 'number') ? `${x.toFixed(1)}%` : '';
+}
+function fmtEdge(pct, n, ready) {
+  if (pct === null || pct === undefined || n === null || n === undefined) return '';
+  const p = fmtPct(pct);
+  return ready ? p : `${p}*`;
+}
+
+function render(snap) {
+  if (!snap) return;
+
+  if (snap.status) {
+    statusEl.textContent = snap.status;
+    return;
+  }
+
+  if (snap.error) {
+    errEl.textContent = snap.error;
+    errEl.classList.add('show');
+  } else {
+    errEl.textContent = '';
+    errEl.classList.remove('show');
+  }
+
+  const c = snap.counts || {};
+  const regime = snap.regime || {};
+  const edge = snap.edge || {};
+  const hz = edge.horizon_minutes ?? 240;
+  edgeHEl.textContent = `${hz} minutes`;
+
+  const riskOff = (regime.risk_off === true);
+  const riskOffText = riskOff ? 'true' : 'false';
+  const warmNote = `(* Edge% is still warming until bucket n ≥ ${edge.min_samples_show ?? 200})`;
+  metaEl.textContent =
+    `Pairs: tickers=${c.tickers_total ?? '?'} | filtered=${c.universe_filtered ?? '?'} | deep_scanned=${c.deep_scanned ?? '?'} | PASS=${c.pass ?? '?'} | DNT=${c.dnt ?? '?'} | risk_off=${riskOffText} | scan_time=${snap.duration_s ?? '?'}s  ${warmNote}`;
+
+  tbody.innerHTML = '';
+  const rows = snap.results || [];
+  for (const r of rows) {
+    if (passOnly.checked && r.status !== 'PASS') continue;
+
+    const tr = document.createElement('tr');
+    tr.className = r.status === 'PASS' ? 'pass' : 'dnt';
+
+    const decision = decisionSummary(r, riskOff, CFG);
+    const reasonsHtml = renderRowReasons(r, CFG);
+
+    tr.innerHTML = `
+      <td>
+        <span class="pill status ${r.status === 'PASS' ? 'pass' : 'dnt'}">${escapeHtml(r.status || '')}</span>
+      </td>
+      <td>
+        <div class="decision">
+          <span class="pill decision-pill ${decision.cls} tip" data-tip="${escapeHtml(decision.tip)}">${escapeHtml(decision.label)}</span>
+          <div class="subcell">${escapeHtml(decision.summary)}</div>
+        </div>
+      </td>
+      <td><span class="tip" data-tip="${escapeHtml(scoreTip(r, CFG))}">${fmtNum(r.score, 1)}</span></td>
+      <td><span class="tip" data-tip="${escapeHtml(edgeTip(r, 'edge_up2_pct', CFG))}">${fmtEdge(r.edge_up2_pct, r.edge_n, r.edge_ready)}</span></td>
+      <td><span class="tip" data-tip="${escapeHtml(edgeTip(r, 'edge_up5_pct', CFG))}">${fmtEdge(r.edge_up5_pct, r.edge_n, r.edge_ready)}</span></td>
+      <td>${r.edge_n ?? ''}</td>
+      <td><code class="pair tip" data-tip="Click to copy">${escapeHtml(r.pair || '')}</code></td>
+      <td><span class="tip" data-tip="${escapeHtml(venueTip(r))}">${venueLabel(r)}</span></td>
+      <td>${fmtNum(r.last, 8)}</td>
+      <td><span class="tip" data-tip="${escapeHtml(spreadTip(r, CFG))}">${fmtNum(r.spread_bps, 1)}</span></td>
+      <td><span class="tip" data-tip="${escapeHtml(atrTip(r, CFG))}">${fmtNum(r.details?.atr4h_pct, 3)}</span></td>
+      <td><span class="tip" data-tip="${escapeHtml(volTip(r, CFG))}">${fmtNum(r.quote_vol_24h, 0)}</span></td>
+      <td class="reasons">${reasonsHtml}</td>
+    `;
+
+    // click-to-copy pair
+    const pairEl = tr.querySelector('.pair');
+    pairEl?.addEventListener('click', () => {
+      navigator.clipboard?.writeText(r.pair || '').catch(()=>{});
+    });
+
+    tbody.appendChild(tr);
+  }
+}
+
+async function scanNow() {
+  statusEl.textContent = 'Scanning…';
+  try {
+    const r = await fetch('/api/scan', {method:'POST'})
+    .then(r => r.json().catch(() => ({})))
+    .then(j => {
+      if (j && j.status === 'error' && j.error) {
+        errEl.textContent = j.error;
+        errEl.classList.add('show');
+      }
+    })
+    .catch(() => {});
+    const payload = await r.json();
+    statusEl.textContent = payload.status === 'ok' ? 'Updated' : 'Scan error';
+  } catch (e) {
+    statusEl.textContent = 'Scan failed';
+  }
+}
+
+scanBtn.addEventListener('click', scanNow);
+
+let ws;
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/scan`);
+  ws.onopen = () => statusEl.textContent = 'Live';
+  ws.onmessage = (evt) => {
+    try { render(JSON.parse(evt.data)); } catch(e) {}
+  };
+  ws.onclose = () => {
+    statusEl.textContent = 'Reconnecting…';
+    setTimeout(connectWS, 1200);
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch(e) {}
+  };
+}
+loadConfig().finally(() => connectWS());
+</script>
+</body>
+</html>
